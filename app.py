@@ -1,1073 +1,1585 @@
-
-import io
+import streamlit as st
 import numpy as np
 import pandas as pd
-import streamlit as st
 import plotly.graph_objects as go
+import hashlib
+
+from scipy.ndimage import gaussian_filter
+from io import BytesIO
 
 
-# ============================================================
-# ROAD SURFACE CURVATURE ANALYZER
-# Preliminary engineering analysis prototype
-# ============================================================
+# =========================================================
+# 1. PAGE CONFIGURATION
+# =========================================================
 
 st.set_page_config(
-    page_title="Road Surface Curvature Analyzer",
+    page_title="Road Surface Analysis & Reliability Engine",
     page_icon="🛣️",
-    layout="wide",
+    layout="wide"
 )
 
-MAX_FILE_MB = 20
-MAX_ROWS = 100_000
-MAX_GRID_CELLS = 250_000
+st.title("🛣️ Road Surface Analysis & Reliability Engine")
 
-
-# ============================================================
-# 1. PAGE HEADER
-# ============================================================
-
-st.title("Road Surface Curvature Analyzer")
-
-st.caption(
-    "Interactive 3D road surface visualization "
-    "and preliminary geometric analysis"
+st.write(
+    """
+    An engineering tool for 3D road surface geometry,
+    curvature analysis, numerical reliability assessment,
+    and multi-criteria surface screening.
+    """
 )
 
-st.warning(
-    "ENGINEERING NOTICE: This application is a research prototype. "
-    "Its outputs are numerical estimates and are not a certified road "
-    "safety assessment, design approval, or substitute for engineering review."
+st.info(
+    """
+    This application analyzes a measured road surface represented by
+    Z = f(X,Y). Its screening indicators are not certified AASHTO
+    design checks, vehicle friction calculations, or drainage audits.
+    """
 )
 
 
-# ============================================================
-# 2. SAMPLE DATA
-# ============================================================
+# =========================================================
+# 2. HELPER FUNCTIONS
+# =========================================================
 
-def make_sample_data():
-
-    x = np.linspace(0.0, 100.0, 41)
-    y = np.linspace(0.0, 12.0, 13)
-
-    X, Y = np.meshgrid(x, y)
+def make_sample_template_df():
+    """Create a regularly spaced XYZ sample grid in metres."""
+    x_vals = np.linspace(0.0, 40.0, 9)
+    y_vals = np.linspace(-3.0, 3.0, 5)
+    X, Y = np.meshgrid(x_vals, y_vals)
 
     Z = (
-        1.5 * np.sin(X / 18.0)
-        + 0.018 * (Y - 6.0) ** 2
+        100.0
+        + 0.03 * X
+        + 0.015 * (Y ** 2)
+        - 0.15 * np.sin(X / 8.0)
     )
 
     return pd.DataFrame({
         "X": X.ravel(),
         "Y": Y.ravel(),
-        "Z": Z.ravel(),
+        "Z": np.round(Z.ravel(), 4)
     })
 
 
-# ============================================================
-# 3. FILE READING
-# ============================================================
+def gaussian_smooth(data, sigma):
+    if sigma <= 0:
+        return data.copy()
 
-def read_uploaded_file(uploaded_file):
-
-    filename = uploaded_file.name.lower()
-
-    if filename.endswith(".csv"):
-
-        raw = uploaded_file.getvalue()
-
-        last_error = None
-
-        for encoding in (
-            "utf-8-sig",
-            "utf-8",
-            "cp1256",
-            "latin1",
-        ):
-
-            try:
-                return pd.read_csv(
-                    io.BytesIO(raw),
-                    encoding=encoding,
-                )
-
-            except UnicodeDecodeError as exc:
-                last_error = exc
-
-        raise ValueError(
-            f"Could not decode CSV file: {last_error}"
-        )
-
-    if filename.endswith(".xlsx"):
-
-        return pd.read_excel(
-            uploaded_file,
-            engine="openpyxl",
-        )
-
-    raise ValueError(
-        "Please upload a CSV or XLSX file."
+    return gaussian_filter(
+        data,
+        sigma=sigma,
+        mode="nearest"
     )
 
 
-# ============================================================
-# 4. DATA VALIDATION AND GRID PREPARATION
-# ============================================================
+def calculate_surface(x, y, Z):
+    dx = float(np.mean(np.diff(x)))
+    dy = float(np.mean(np.diff(y)))
 
-def prepare_grid(data):
+    if dx <= 0 or dy <= 0:
+        raise ValueError("X and Y coordinates must be increasing.")
 
-    if data.empty:
-        raise ValueError("The uploaded file is empty.")
+    zy, zx = np.gradient(Z, dy, dx, edge_order=2)
 
-    if len(data) > MAX_ROWS:
-        raise ValueError(
-            f"File contains more than {MAX_ROWS:,} rows."
-        )
+    zyy, zyx = np.gradient(zy, dy, dx, edge_order=2)
+    zxy, zxx = np.gradient(zx, dy, dx, edge_order=2)
 
-    normalized = {
-        str(c).strip().lower(): c
-        for c in data.columns
-    }
+    zxy = (zxy + zyx) / 2
 
-    missing = [
-        name
-        for name in ("x", "y", "z")
-        if name not in normalized
-    ]
+    p = zx
+    q = zy
 
-    if missing:
-        raise ValueError(
-            "Required columns are X, Y, Z. Missing: "
-            + ", ".join(missing).upper()
-        )
+    r = zxx
+    s = zxy
+    t = zyy
 
-    df = data[
-        [
-            normalized["x"],
-            normalized["y"],
-            normalized["z"],
-        ]
-    ].copy()
-
-    df.columns = ["X", "Y", "Z"]
-
-    for col in ("X", "Y", "Z"):
-
-        df[col] = pd.to_numeric(
-            df[col],
-            errors="coerce",
-        )
-
-    original_count = len(df)
-
-    df = df.replace(
-        [np.inf, -np.inf],
-        np.nan,
-    ).dropna()
-
-    removed_rows = original_count - len(df)
-
-    if len(df) < 9:
-        raise ValueError(
-            "At least 9 valid XYZ points are required."
-        )
-
-    x_values = np.sort(df["X"].unique())
-    y_values = np.sort(df["Y"].unique())
-
-    if len(x_values) < 3 or len(y_values) < 3:
-        raise ValueError(
-            "At least 3 unique X and 3 unique Y values are required."
-        )
-
-    grid_cells = len(x_values) * len(y_values)
-
-    if grid_cells > MAX_GRID_CELLS:
-        raise ValueError(
-            f"Grid is too large: {grid_cells:,} cells. "
-            f"Maximum allowed: {MAX_GRID_CELLS:,}."
-        )
-
-    duplicate_rows = int(
-        df.duplicated(
-            subset=["X", "Y"]
-        ).sum()
-    )
-
-    table = df.pivot_table(
-        index="Y",
-        columns="X",
-        values="Z",
-        aggfunc="mean",
-    ).sort_index().sort_index(axis=1)
-
-    if table.isna().any().any():
-
-        missing_cells = int(
-            table.isna().sum().sum()
-        )
-
-        raise ValueError(
-            f"The rectangular grid has {missing_cells} missing cells. "
-            "Missing elevations are not automatically interpolated."
-        )
-
-    x = table.columns.to_numpy(dtype=float)
-    y = table.index.to_numpy(dtype=float)
-    z = table.to_numpy(dtype=float)
-
-    if not (
-        np.all(np.diff(x) > 0)
-        and np.all(np.diff(y) > 0)
-    ):
-        raise ValueError(
-            "X and Y must be strictly increasing."
-        )
-
-    if not np.isfinite(z).all():
-        raise ValueError(
-            "Invalid elevation values were found."
-        )
-
-    return x, y, z, {
-        "valid_rows": len(df),
-        "removed_rows": removed_rows,
-        "duplicate_rows": duplicate_rows,
-        "grid_rows": len(y),
-        "grid_columns": len(x),
-        "grid_cells": grid_cells,
-    }
-
-
-# ============================================================
-# 5. ENGINEERING CALCULATIONS
-# ============================================================
-
-def calculate_surface(x, y, z):
-
-    if z.shape != (len(y), len(x)):
-        raise ValueError(
-            "Surface dimensions do not match coordinate dimensions."
-        )
-
-    if len(x) < 3 or len(y) < 3:
-        raise ValueError(
-            "At least 3 rows and 3 columns are needed."
-        )
-
-    if not (
-        np.all(np.diff(x) > 0)
-        and np.all(np.diff(y) > 0)
-    ):
-        raise ValueError(
-            "Coordinate arrays must be strictly increasing."
-        )
-
-    # First derivatives
-    z_y, z_x = np.gradient(
-        z,
-        y,
-        x,
-        edge_order=2,
-    )
-
-    # Second derivatives
-    z_yy = np.gradient(
-        z_y,
-        y,
-        axis=0,
-        edge_order=2,
-    )
-
-    z_xx = np.gradient(
-        z_x,
-        x,
-        axis=1,
-        edge_order=2,
-    )
-
-    # Mixed derivative, averaged from both calculation paths
-    z_xy_a = np.gradient(
-        z_x,
-        y,
-        axis=0,
-        edge_order=2,
-    )
-
-    z_xy_b = np.gradient(
-        z_y,
-        x,
-        axis=1,
-        edge_order=2,
-    )
-
-    z_xy = 0.5 * (z_xy_a + z_xy_b)
-
-    # First fundamental expression denominator
-    denominator = (
-        1.0
-        + z_x**2
-        + z_y**2
-    )
+    W = 1 + p**2 + q**2
 
     # Gaussian curvature
-    gaussian_k = (
-        z_xx * z_yy - z_xy**2
-    ) / denominator**2
+    K = (r * t - s**2) / W**2
 
     # Mean curvature
-    mean_h = (
-        (1.0 + z_y**2) * z_xx
-        - 2.0 * z_x * z_y * z_xy
-        + (1.0 + z_x**2) * z_yy
-    ) / (2.0 * denominator**1.5)
+    H = (
+        (1 + q**2) * r
+        - 2 * p * q * s
+        + (1 + p**2) * t
+    ) / (2 * W**1.5)
 
     # Principal curvatures
-    discriminant_raw = mean_h**2 - gaussian_k
+    discriminant = np.maximum(H**2 - K, 0)
 
-    negative_count = int(
-        np.count_nonzero(discriminant_raw < -1e-10)
+    k1 = H + np.sqrt(discriminant)
+    k2 = H - np.sqrt(discriminant)
+
+    # Slopes
+    longitudinal_grade = p * 100
+    cross_slope = q * 100
+    slope_magnitude = np.sqrt(p**2 + q**2) * 100
+
+    # Directional normal curvature
+    longitudinal_curvature = (
+        r / (np.sqrt(W) * (1 + p**2))
     )
 
-    discriminant = np.maximum(
-        discriminant_raw,
-        0.0,
+    transverse_curvature = (
+        t / (np.sqrt(W) * (1 + q**2))
     )
-
-    principal_1 = (
-        mean_h + np.sqrt(discriminant)
-    )
-
-    principal_2 = (
-        mean_h - np.sqrt(discriminant)
-    )
-
-    # Total gradient magnitude expressed as percentage
-    slope_percent = (
-        np.sqrt(z_x**2 + z_y**2) * 100.0
-    )
-
-    results = {
-        "Gaussian Curvature (K)": gaussian_k,
-        "Mean Curvature (H)": mean_h,
-        "Principal Curvature k1": principal_1,
-        "Principal Curvature k2": principal_2,
-        "Slope Magnitude (%)": slope_percent,
-    }
-
-    for name, arr in results.items():
-
-        if not np.isfinite(arr).all():
-            raise ValueError(
-                f"Non-finite results found in {name}."
-            )
-
-    return results, negative_count
-
-
-# ============================================================
-# 6. MATHEMATICAL VALIDATION TESTS
-# ============================================================
-
-def run_math_checks():
-
-    test_x = np.linspace(-2.0, 2.0, 41)
-    test_y = np.linspace(-2.0, 2.0, 41)
-
-    X, Y = np.meshgrid(test_x, test_y)
-
-    # Test 1: Flat plane
-    plane = 2.0 * X - 3.0 * Y + 5.0
-
-    plane_results, _ = calculate_surface(
-        test_x,
-        test_y,
-        plane,
-    )
-
-    center = (20, 20)
-
-    plane_ok = (
-        abs(plane_results["Gaussian Curvature (K)"][center]) < 1e-8
-        and abs(plane_results["Mean Curvature (H)"][center]) < 1e-8
-    )
-
-    # Test 2: Paraboloid z = a(x²+y²)
-    a = 0.1
-
-    paraboloid = a * (X**2 + Y**2)
-
-    paraboloid_results, _ = calculate_surface(
-        test_x,
-        test_y,
-        paraboloid,
-    )
-
-    paraboloid_k = paraboloid_results[
-        "Gaussian Curvature (K)"
-    ][center]
-
-    paraboloid_h = paraboloid_results[
-        "Mean Curvature (H)"
-    ][center]
-
-    paraboloid_k1 = paraboloid_results[
-        "Principal Curvature k1"
-    ][center]
-
-    paraboloid_k2 = paraboloid_results[
-        "Principal Curvature k2"
-    ][center]
-
-    paraboloid_ok = (
-        abs(paraboloid_k - 4 * a**2) < 1e-7
-        and abs(paraboloid_h - 2 * a) < 1e-7
-        and abs(paraboloid_k1 - 2 * a) < 1e-7
-        and abs(paraboloid_k2 - 2 * a) < 1e-7
-    )
-
-    return plane_ok, paraboloid_ok
-
-
-# ============================================================
-# 7. MAXIMUM ABSOLUTE VALUE AND LOCATION
-# ============================================================
-
-def maximum_absolute_location(values, x, y):
-
-    row, col = np.unravel_index(
-        np.argmax(np.abs(values)),
-        values.shape,
-    )
-
-    signed_value = float(values[row, col])
 
     return {
-        "absolute": abs(signed_value),
-        "signed": signed_value,
-        "x": float(x[col]),
-        "y": float(y[row]),
+        "zx": p,
+        "zy": q,
+        "zxx": r,
+        "zyy": t,
+        "zxy": s,
+        "K": K,
+        "H": H,
+        "k1": k1,
+        "k2": k2,
+        "longitudinal_grade": longitudinal_grade,
+        "cross_slope": cross_slope,
+        "slope_magnitude": slope_magnitude,
+        "longitudinal_curvature": longitudinal_curvature,
+        "transverse_curvature": transverse_curvature
     }
 
 
-# ============================================================
-# 8. INTERACTIVE 3D SURFACE
-# ============================================================
+def curvature_statistics(values):
+    values = np.asarray(values)
+    values = values[np.isfinite(values)]
 
-def build_3d_surface(x, y, z, unit):
+    if values.size == 0:
+        return {
+            "Minimum": np.nan,
+            "Maximum": np.nan,
+            "Mean": np.nan,
+            "Standard Deviation": np.nan
+        }
+
+    return {
+        "Minimum": np.min(values),
+        "Maximum": np.max(values),
+        "Mean": np.mean(values),
+        "Standard Deviation": np.std(values)
+    }
+
+
+def stability_score(reference, comparison):
+    difference = reference - comparison
+
+    rms_difference = np.sqrt(np.nanmean(difference**2))
+    reference_scale = np.sqrt(np.nanmean(reference**2))
+
+    if reference_scale < 1e-12:
+        if rms_difference < 1e-12:
+            return 100.0, rms_difference
+        return 0.0, rms_difference
+
+    relative_difference = rms_difference / reference_scale
+    score = 100 / (1 + relative_difference)
+
+    return score, rms_difference
+
+
+def calculate_surface_screening(
+    results,
+    max_grade,
+    max_cross_slope,
+    max_long_curvature,
+    max_trans_curvature
+):
+    criteria = {}
+
+    criteria["Grade_Exceedance"] = (
+        np.abs(results["longitudinal_grade"]) > max_grade
+        if max_grade > 0
+        else np.zeros_like(results["longitudinal_grade"], dtype=bool)
+    )
+
+    criteria["Cross_Slope_Exceedance"] = (
+        np.abs(results["cross_slope"]) > max_cross_slope
+        if max_cross_slope > 0
+        else np.zeros_like(results["cross_slope"], dtype=bool)
+    )
+
+    criteria["Longitudinal_Curvature_Exceedance"] = (
+        np.abs(results["longitudinal_curvature"]) > max_long_curvature
+        if max_long_curvature > 0
+        else np.zeros_like(results["longitudinal_curvature"], dtype=bool)
+    )
+
+    criteria["Transverse_Curvature_Exceedance"] = (
+        np.abs(results["transverse_curvature"]) > max_trans_curvature
+        if max_trans_curvature > 0
+        else np.zeros_like(results["transverse_curvature"], dtype=bool)
+    )
+
+    active_criteria = sum([
+        max_grade > 0,
+        max_cross_slope > 0,
+        max_long_curvature > 0,
+        max_trans_curvature > 0
+    ])
+
+    risk_count = np.zeros(results["K"].shape, dtype=np.uint8)
+
+    for mask in criteria.values():
+        risk_count += mask.astype(np.uint8)
+
+    if active_criteria > 0:
+        risk_score = (
+            risk_count.astype(float) / active_criteria * 100
+        )
+    else:
+        risk_score = np.full(results["K"].shape, np.nan)
+
+    return {
+        "criteria": criteria,
+        "risk_count": risk_count,
+        "risk_score": risk_score,
+        "active_criteria": active_criteria
+    }
+
+
+def make_surface_plot(x, y, Z, title):
+    X, Y = np.meshgrid(x, y)
 
     fig = go.Figure(
         data=[
             go.Surface(
-                x=x,
-                y=y,
-                z=z,
+                x=X,
+                y=Y,
+                z=Z,
                 colorscale="Viridis",
-                colorbar={
-                    "title": f"Elevation ({unit})"
-                },
-                hovertemplate=(
-                    "X: %{x:.3f}<br>"
-                    "Y: %{y:.3f}<br>"
-                    "Elevation: %{z:.4f}"
-                    f" {unit}"
-                    "<extra></extra>"
-                ),
-            )
-        ]
-    )
-
-    fig.update_layout(
-        title="Interactive 3D Road Surface",
-        height=600,
-        margin={
-            "l": 10,
-            "r": 10,
-            "t": 50,
-            "b": 10,
-        },
-        scene={
-            "xaxis_title": f"X ({unit})",
-            "yaxis_title": f"Y ({unit})",
-            "zaxis_title": f"Elevation ({unit})",
-            "aspectmode": "data",
-        },
-    )
-
-    return fig
-
-
-# ============================================================
-# 9. INTERACTIVE ANALYSIS MAPS
-# ============================================================
-
-def build_heatmap(
-    x,
-    y,
-    z,
-    values,
-    title,
-    metric_unit,
-    coordinate_unit,
-    colorscale,
-):
-
-    fig = go.Figure(
-        data=[
-            go.Heatmap(
-                x=x,
-                y=y,
-                z=values,
-                customdata=z,
-                colorscale=colorscale,
-                colorbar={
-                    "title": metric_unit
-                },
-                hovertemplate=(
-                    f"{title}: %{{z:.6g}} {metric_unit}<br>"
-                    f"X: %{{x:.4f}} {coordinate_unit}<br>"
-                    f"Y: %{{y:.4f}} {coordinate_unit}<br>"
-                    f"Elevation: %{{customdata:.4f}} "
-                    f"{coordinate_unit}"
-                    "<extra></extra>"
-                ),
-                connectgaps=False,
+                colorbar=dict(title="Elevation (m)")
             )
         ]
     )
 
     fig.update_layout(
         title=title,
-        height=430,
-        margin={
-            "l": 40,
-            "r": 20,
-            "t": 50,
-            "b": 40,
-        },
-        xaxis_title=f"X ({coordinate_unit})",
-        yaxis_title=f"Y ({coordinate_unit})",
+        scene=dict(
+            xaxis_title="X (m)",
+            yaxis_title="Y (m)",
+            zaxis_title="Elevation Z (m)",
+            aspectmode="data"
+        ),
+        height=650
     )
 
     return fig
 
 
-# ============================================================
-# 10. INPUT INTERFACE
-# ============================================================
-
-with st.sidebar:
-
-    st.header("Input Data")
-
-    uploaded_file = st.file_uploader(
-        "Upload road surface data",
-        type=["csv", "xlsx"],
-        help="Required columns: X, Y, Z.",
+def make_heatmap(
+    x,
+    y,
+    values,
+    title,
+    colorbar_title,
+    colorscale="RdYlBu_r",
+    highlight_point=None
+):
+    fig = go.Figure(
+        data=go.Heatmap(
+            x=x,
+            y=y,
+            z=values,
+            colorscale=colorscale,
+            colorbar=dict(title=colorbar_title)
+        )
     )
 
-    st.download_button(
-        "Download Sample CSV",
-        data=make_sample_data().to_csv(index=False).encode("utf-8"),
-        file_name="road_surface_sample.csv",
-        mime="text/csv",
-        use_container_width=True,
+    if highlight_point is not None:
+        hx, hy = highlight_point
+
+        fig.add_trace(
+            go.Scatter(
+                x=[hx],
+                y=[hy],
+                mode="markers",
+                name="Selected Point",
+                marker=dict(
+                    size=13,
+                    color="#00FFAA",
+                    symbol="x-thin",
+                    line=dict(color="#111111", width=2.5)
+                ),
+                hovertemplate=(
+                    "Selected Point<br>"
+                    "X: %{x:.3f} m<br>"
+                    "Y: %{y:.3f} m"
+                    "<extra></extra>"
+                )
+            )
+        )
+
+    fig.update_layout(
+        title=title,
+        xaxis_title="X (m)",
+        yaxis_title="Y (m)",
+        height=450
     )
 
-    st.divider()
-
-    unit = st.selectbox(
-        "Coordinate and elevation unit",
-        ["metres (m)", "feet (ft)"],
-    )
-
-    st.caption(
-        "Select the unit already used by your input data. "
-        "This setting changes labels only; it does not convert coordinates."
-    )
+    return fig
 
 
-# ============================================================
-# 11. LOAD DATA
-# ============================================================
+def make_simulation_signature(
+    x,
+    y,
+    Z,
+    noise_level,
+    number_of_trials
+):
+    """Identify the exact surface and simulation settings."""
+    digest = hashlib.sha256()
 
-try:
+    digest.update(np.asarray(x).tobytes())
+    digest.update(np.asarray(y).tobytes())
+    digest.update(np.asarray(Z).tobytes())
 
-    if uploaded_file is not None:
+    digest.update(str(float(noise_level)).encode())
+    digest.update(str(int(number_of_trials)).encode())
 
-        if uploaded_file.size > MAX_FILE_MB * 1024 * 1024:
-            raise ValueError(
-                f"File exceeds the {MAX_FILE_MB} MB upload limit."
+    return digest.hexdigest()
+
+
+def online_uncertainty_simulation(
+    x,
+    y,
+    Z,
+    noise_level,
+    number_of_trials,
+    geometry_names,
+    seed=42
+):
+    """
+    Calculate simulation standard deviation using Welford's
+    online algorithm without storing all simulation arrays.
+
+    Uses population standard deviation (ddof=0), matching
+    np.std(simulated, axis=0) in the previous implementation.
+    """
+    parameters = [
+        "K",
+        "H",
+        "longitudinal_curvature",
+        "transverse_curvature"
+    ]
+
+    means = {
+        parameter: np.zeros_like(Z, dtype=float)
+        for parameter in parameters
+    }
+
+    M2 = {
+        parameter: np.zeros_like(Z, dtype=float)
+        for parameter in parameters
+    }
+
+    rng = np.random.default_rng(seed)
+
+    with st.spinner("Running elevation uncertainty simulations..."):
+        for trial in range(1, number_of_trials + 1):
+            noise = rng.normal(
+                loc=0,
+                scale=noise_level,
+                size=Z.shape
             )
 
-        input_df = read_uploaded_file(uploaded_file)
+            Z_perturbed = Z + noise
 
-        source = uploaded_file.name
-
-    else:
-
-        input_df = make_sample_data()
-
-        source = "Built-in example surface"
-
-    x, y, z, data_info = prepare_grid(input_df)
-
-except Exception as exc:
-
-    st.error(
-        f"Data processing failed: {exc}"
-    )
-
-    st.stop()
-
-
-unit_short = (
-    "m"
-    if unit.startswith("metres")
-    else "ft"
-)
-
-st.success(
-    f"Data loaded successfully: {source}"
-)
-
-
-# ============================================================
-# 12. DATA QUALITY INFORMATION
-# ============================================================
-
-if data_info["removed_rows"]:
-
-    st.warning(
-        f"{data_info['removed_rows']} invalid row(s) were removed."
-    )
-
-if data_info["duplicate_rows"]:
-
-    st.warning(
-        f"{data_info['duplicate_rows']} duplicate X-Y rows "
-        "were averaged."
-    )
-
-
-st.subheader("1. Data Overview")
-
-c1, c2, c3, c4 = st.columns(4)
-
-c1.metric(
-    "Grid rows",
-    f"{data_info['grid_rows']:,}",
-)
-
-c2.metric(
-    "Grid columns",
-    f"{data_info['grid_columns']:,}",
-)
-
-c3.metric(
-    "Grid cells",
-    f"{data_info['grid_cells']:,}",
-)
-
-c4.metric(
-    "Elevation range",
-    f"{np.ptp(z):.4f} {unit_short}",
-)
-
-
-with st.expander("Preview elevation grid"):
-
-    preview = pd.DataFrame(
-        z,
-        index=y,
-        columns=x,
-    )
-
-    st.dataframe(
-        preview.round(5),
-        use_container_width=True,
-    )
-
-
-# ============================================================
-# 13. CALCULATIONS
-# ============================================================
-
-try:
-
-    results, negative_count = calculate_surface(
-        x,
-        y,
-        z,
-    )
-
-except Exception as exc:
-
-    st.error(
-        f"Calculation failed: {exc}"
-    )
-
-    st.stop()
-
-
-if negative_count:
-
-    st.warning(
-        f"H² − K was below the numerical tolerance at "
-        f"{negative_count} cells. These values were clipped "
-        "to zero when calculating principal curvatures. "
-        "Inspect the input and numerical resolution."
-    )
-
-
-# ============================================================
-# 14. MATHEMATICAL SELF-TESTS
-# ============================================================
-
-st.subheader("2. Mathematical Formula Checks")
-
-try:
-
-    plane_ok, paraboloid_ok = run_math_checks()
-
-    if plane_ok and paraboloid_ok:
-
-        st.success(
-            "Both analytical reference-surface checks passed."
-        )
-
-    else:
-
-        st.error(
-            "At least one analytical reference-surface check failed. "
-            "Do not rely on the curvature outputs until investigated."
-        )
-
-    with st.expander("What do these tests check?"):
-
-        st.write(
-            "Flat plane: Gaussian and mean curvature should be zero."
-        )
-
-        st.write(
-            "Paraboloid z = 0.1(x² + y²): "
-            "at its center, both principal curvatures should be 0.2, "
-            "Gaussian curvature 0.04, and mean curvature 0.2."
-        )
-
-except Exception as exc:
-
-    st.error(
-        f"Mathematical checks could not run: {exc}"
-    )
-
-
-# ============================================================
-# 15. INTERACTIVE 3D SURFACE
-# ============================================================
-
-st.subheader("3. Three-Dimensional Road Surface")
-
-st.plotly_chart(
-    build_3d_surface(
-        x,
-        y,
-        z,
-        unit_short,
-    ),
-    use_container_width=True,
-    config={
-        "displaylogo": False,
-        "scrollZoom": True,
-        "responsive": True,
-    },
-)
-
-st.caption(
-    "Rotate the surface by dragging. Zoom using the chart controls "
-    "or supported touch gestures. Hover over a point to inspect X, Y, and Z."
-)
-
-
-# ============================================================
-# 16. ANALYSIS MAPS
-# ============================================================
-
-st.subheader("4. Surface Analysis Maps")
-
-st.caption(
-    "Hover over the maps to inspect the coordinates, elevation, "
-    "and calculated value at a grid location."
-)
-
-map_items = [
-
-    (
-        "Gaussian Curvature (K)",
-        results["Gaussian Curvature (K)"],
-        f"1/{unit_short}²",
-        "RdBu",
-    ),
-
-    (
-        "Mean Curvature (H)",
-        results["Mean Curvature (H)"],
-        f"1/{unit_short}",
-        "RdBu",
-    ),
-
-    (
-        "Principal Curvature k1",
-        results["Principal Curvature k1"],
-        f"1/{unit_short}",
-        "RdBu",
-    ),
-
-    (
-        "Principal Curvature k2",
-        results["Principal Curvature k2"],
-        f"1/{unit_short}",
-        "RdBu",
-    ),
-
-    (
-        "Slope Magnitude",
-        results["Slope Magnitude (%)"],
-        "%",
-        "Viridis",
-    ),
-
-]
-
-
-for start in range(0, len(map_items), 2):
-
-    columns = st.columns(2)
-
-    for col, item in zip(
-        columns,
-        map_items[start:start + 2],
-    ):
-
-        title, values, metric_unit, colorscale = item
-
-        with col:
-
-            fig = build_heatmap(
+            perturbed_results = calculate_surface(
                 x,
                 y,
-                z,
-                values,
-                title,
-                metric_unit,
-                unit_short,
-                colorscale,
+                Z_perturbed
             )
 
-            st.plotly_chart(
-                fig,
-                use_container_width=True,
-                config={
-                    "displaylogo": False,
-                    "responsive": True,
-                },
-            )
+            for parameter in parameters:
+                values = perturbed_results[parameter]
+
+                delta = values - means[parameter]
+                means[parameter] += delta / trial
+
+                delta2 = values - means[parameter]
+                M2[parameter] += delta * delta2
+
+    uncertainty_maps = {}
+    uncertainty_summary = []
+
+    for parameter in parameters:
+        # Population standard deviation: denominator N (ddof=0).
+        standard_deviation_map = np.sqrt(
+            M2[parameter] / number_of_trials
+        )
+
+        uncertainty_maps[parameter] = standard_deviation_map
+
+        uncertainty_summary.append({
+            # Human-readable engineering name for display and Excel.
+            "Parameter": geometry_names[parameter],
+            "Mean Simulation Standard Deviation":
+                float(np.mean(standard_deviation_map)),
+            "Maximum Simulation Standard Deviation":
+                float(np.max(standard_deviation_map))
+        })
+
+    uncertainty_df = pd.DataFrame(uncertainty_summary)
+
+    return {
+        "maps": uncertainty_maps,
+        "summary": uncertainty_df,
+        "parameters": parameters,
+        "noise_level": noise_level,
+        "number_of_trials": number_of_trials,
+        "random_seed": seed
+    }
 
 
-# ============================================================
-# 17. KEY RESULTS
-# ============================================================
+# =========================================================
+# 3. SESSION STATE INITIALIZATION
+# =========================================================
 
-st.subheader("5. Key Numerical Results")
+if "uncertainty_data" not in st.session_state:
+    st.session_state.uncertainty_data = None
 
-minimum_index = np.unravel_index(
-    np.argmin(z),
-    z.shape,
-)
+if "uncertainty_signature" not in st.session_state:
+    st.session_state.uncertainty_signature = None
 
-maximum_index = np.unravel_index(
-    np.argmax(z),
-    z.shape,
-)
+if "point_story_x" not in st.session_state:
+    st.session_state.point_story_x = None
 
-st.write(
-    f"**Minimum elevation:** "
-    f"{z[minimum_index]:.6f} {unit_short} "
-    f"at X = {x[minimum_index[1]]:.4f}, "
-    f"Y = {y[minimum_index[0]]:.4f}"
-)
-
-st.write(
-    f"**Maximum elevation:** "
-    f"{z[maximum_index]:.6f} {unit_short} "
-    f"at X = {x[maximum_index[1]]:.4f}, "
-    f"Y = {y[maximum_index[0]]:.4f}"
-)
+if "point_story_y" not in st.session_state:
+    st.session_state.point_story_y = None
 
 
-summary_rows = []
+# =========================================================
+# 4. SIDEBAR - SCREENING PARAMETERS
+# =========================================================
 
-for name, values in results.items():
+with st.sidebar:
+    st.header("Surface Screening Parameters")
 
-    loc = maximum_absolute_location(
-        values,
-        x,
-        y,
+    st.write(
+        """
+        Enter the maximum acceptable values for your
+        selected screening criteria.
+
+        Set a value to zero to disable that criterion.
+        """
     )
 
-    if name == "Gaussian Curvature (K)":
+    max_grade = st.number_input(
+        "Maximum longitudinal grade (%)",
+        min_value=0.0,
+        value=0.0,
+        step=0.5
+    )
 
-        value_unit = f"1/{unit_short}²"
+    max_cross_slope = st.number_input(
+        "Maximum cross slope (%)",
+        min_value=0.0,
+        value=0.0,
+        step=0.5
+    )
 
-    elif name == "Slope Magnitude (%)":
+    max_long_curvature = st.number_input(
+        "Maximum longitudinal curvature (1/m)",
+        min_value=0.0,
+        value=0.0,
+        step=0.001,
+        format="%.4f"
+    )
 
-        value_unit = "%"
+    max_trans_curvature = st.number_input(
+        "Maximum transverse curvature (1/m)",
+        min_value=0.0,
+        value=0.0,
+        step=0.001,
+        format="%.4f"
+    )
 
+
+# =========================================================
+# 5. FILE UPLOAD
+# =========================================================
+
+st.header("1. Upload Road Surface Data")
+
+uploaded_file = st.file_uploader(
+    "Upload a CSV or Excel file",
+    type=["csv", "xlsx"]
+)
+
+if uploaded_file is None:
+    st.info(
+        """
+        Upload a file containing X, Y and Z coordinates to begin,
+        or download the sample CSV template below to test the app.
+        """
+    )
+
+    template_df = make_sample_template_df()
+
+    st.download_button(
+        label="Download Sample CSV Template",
+        data=template_df.to_csv(index=False).encode("utf-8-sig"),
+        file_name="road_surface_template.csv",
+        mime="text/csv"
+    )
+
+    st.stop()
+
+
+try:
+    if uploaded_file.name.lower().endswith(".csv"):
+        df = pd.read_csv(uploaded_file)
     else:
+        df = pd.read_excel(uploaded_file)
 
-        value_unit = f"1/{unit_short}"
+except Exception as error:
+    st.error(f"Could not read the file: {error}")
+    st.stop()
 
-    summary_rows.append({
 
-        "Parameter": name,
+if df.empty:
+    st.error("The uploaded file is empty.")
+    st.stop()
 
-        "Maximum absolute magnitude": loc["absolute"],
 
-        "Signed value at location": loc["signed"],
+st.subheader("Original Data Preview")
+st.dataframe(df.head(10), use_container_width=True)
 
-        "X location": loc["x"],
 
-        "Y location": loc["y"],
+# =========================================================
+# 6. COORDINATE CONFIGURATION
+# =========================================================
 
-        "Unit": value_unit,
+st.header("2. Coordinate Configuration")
 
+columns = list(df.columns)
+
+if len(columns) < 3:
+    st.error("The file must contain at least three columns.")
+    st.stop()
+
+
+col1, col2, col3 = st.columns(3)
+
+with col1:
+    x_column = st.selectbox("X coordinate column", columns)
+
+with col2:
+    y_options = [c for c in columns if c != x_column]
+    y_column = st.selectbox("Y coordinate column", y_options)
+
+with col3:
+    z_options = [
+        c for c in columns
+        if c not in [x_column, y_column]
+    ]
+    z_column = st.selectbox("Z elevation column", z_options)
+
+
+data = df[[x_column, y_column, z_column]].copy()
+
+for column in [x_column, y_column, z_column]:
+    data[column] = pd.to_numeric(data[column], errors="coerce")
+
+data = data.replace([np.inf, -np.inf], np.nan).dropna()
+
+if len(data) < 9:
+    st.error("At least 9 valid XYZ points are required.")
+    st.stop()
+
+
+data = (
+    data.groupby([x_column, y_column], as_index=False)[z_column]
+    .mean()
+)
+
+x_values = np.sort(data[x_column].unique())
+y_values = np.sort(data[y_column].unique())
+
+if len(x_values) < 3 or len(y_values) < 3:
+    st.error(
+        "At least 3 unique X and 3 unique Y coordinates are required."
+    )
+    st.stop()
+
+if len(x_values) * len(y_values) > 250000:
+    st.error(
+        "The grid exceeds the maximum supported size of 250,000 cells."
+    )
+    st.stop()
+
+
+dx_values = np.diff(x_values)
+dy_values = np.diff(y_values)
+
+dx = float(np.mean(dx_values))
+dy = float(np.mean(dy_values))
+
+if not np.allclose(dx_values, dx, rtol=1e-3, atol=1e-8):
+    st.error("X coordinates must form a regularly spaced grid.")
+    st.stop()
+
+if not np.allclose(dy_values, dy, rtol=1e-3, atol=1e-8):
+    st.error("Y coordinates must form a regularly spaced grid.")
+    st.stop()
+
+
+grid = (
+    data.pivot(index=y_column, columns=x_column, values=z_column)
+    .reindex(index=y_values, columns=x_values)
+)
+
+if grid.isna().any().any():
+    st.error(
+        """
+        The XYZ data do not form a complete rectangular grid.
+        Missing grid cells were detected.
+
+        Please provide a complete regularly spaced surface grid.
+        """
+    )
+    st.stop()
+
+
+Z = grid.to_numpy(dtype=float)
+
+if not np.all(np.isfinite(Z)):
+    st.error("The elevation grid contains invalid values.")
+    st.stop()
+
+
+st.success(
+    f"Valid surface grid: {len(x_values)} × {len(y_values)} points."
+)
+
+st.write(
+    f"""
+    **Grid spacing:**
+
+    - ΔX = {dx:.4f} m
+    - ΔY = {dy:.4f} m
+    """
+)
+
+
+# =========================================================
+# 7. GEOMETRY NAMES AND POINT INITIALIZATION
+# =========================================================
+
+geometry_names = {
+    "longitudinal_grade": "Longitudinal Grade (%)",
+    "cross_slope": "Cross Slope (%)",
+    "slope_magnitude": "Total Slope Magnitude (%)",
+    "longitudinal_curvature":
+        "Longitudinal Directional Curvature (1/m)",
+    "transverse_curvature":
+        "Transverse Directional Curvature (1/m)",
+    "K": "Gaussian Curvature (1/m²)",
+    "H": "Mean Curvature (1/m)",
+    "k1": "Principal Curvature 1 (1/m)",
+    "k2": "Principal Curvature 2 (1/m)"
+}
+
+# Initialize the selected point before drawing heatmaps.
+if (
+    st.session_state.point_story_x is None
+    or st.session_state.point_story_x not in x_values
+):
+    st.session_state.point_story_x = float(
+        x_values[len(x_values) // 2]
+    )
+
+if (
+    st.session_state.point_story_y is None
+    or st.session_state.point_story_y not in y_values
+):
+    st.session_state.point_story_y = float(
+        y_values[len(y_values) // 2]
+    )
+
+highlight_pt = (
+    float(st.session_state.point_story_x),
+    float(st.session_state.point_story_y)
+)
+
+
+# =========================================================
+# 8. ORIGINAL ROAD SURFACE
+# =========================================================
+
+st.header("3. Three-Dimensional Road Surface")
+
+st.plotly_chart(
+    make_surface_plot(
+        x_values,
+        y_values,
+        Z,
+        "Original Road Surface"
+    ),
+    use_container_width=True
+)
+
+m1, m2, m3 = st.columns(3)
+
+m1.metric("Minimum Elevation", f"{np.min(Z):.3f} m")
+m2.metric("Maximum Elevation", f"{np.max(Z):.3f} m")
+m3.metric("Elevation Range", f"{np.ptp(Z):.3f} m")
+
+
+# =========================================================
+# 9. SURFACE GEOMETRY
+# =========================================================
+
+st.header("4. Surface Geometry Calculations")
+
+results = calculate_surface(x_values, y_values, Z)
+
+for key, title in geometry_names.items():
+    st.subheader(title)
+
+    st.plotly_chart(
+        make_heatmap(
+            x_values,
+            y_values,
+            results[key],
+            title,
+            title,
+            highlight_point=highlight_pt
+        ),
+        use_container_width=True
+    )
+
+
+# =========================================================
+# 10. COMPOUND SURFACE SCREENING
+# =========================================================
+
+st.header("5. Compound Surface Screening")
+
+st.write(
+    """
+    This module checks whether multiple user-defined geometric
+    thresholds are exceeded at the same surface location.
+
+    The score represents the percentage of active criteria
+    exceeded at a grid cell. It is not a probability of an accident
+    or a certified road safety rating.
+    """
+)
+
+screening = calculate_surface_screening(
+    results,
+    max_grade,
+    max_cross_slope,
+    max_long_curvature,
+    max_trans_curvature
+)
+
+criteria = screening["criteria"]
+risk_count = screening["risk_count"]
+risk_score = screening["risk_score"]
+active_criteria = screening["active_criteria"]
+
+
+criterion_names = {
+    "Grade_Exceedance": "Longitudinal Grade",
+    "Cross_Slope_Exceedance": "Cross Slope",
+    "Longitudinal_Curvature_Exceedance":
+        "Longitudinal Curvature",
+    "Transverse_Curvature_Exceedance":
+        "Transverse Curvature"
+}
+
+threshold_values = {
+    "Grade_Exceedance": max_grade,
+    "Cross_Slope_Exceedance": max_cross_slope,
+    "Longitudinal_Curvature_Exceedance": max_long_curvature,
+    "Transverse_Curvature_Exceedance": max_trans_curvature
+}
+
+threshold_units = {
+    "Grade_Exceedance": "%",
+    "Cross_Slope_Exceedance": "%",
+    "Longitudinal_Curvature_Exceedance": "1/m",
+    "Transverse_Curvature_Exceedance": "1/m"
+}
+
+
+criterion_summary = []
+
+for key, title in criterion_names.items():
+    threshold = threshold_values[key]
+    enabled = threshold > 0
+
+    criterion_summary.append({
+        "Criterion": title,
+        "Threshold": threshold,
+        "Threshold Unit": threshold_units[key],
+        "Status": "Enabled" if enabled else "Disabled",
+        "Exceeded Cells": int(np.count_nonzero(criteria[key])),
+        "Exceeded Percentage (%)": (
+            float(np.mean(criteria[key]) * 100)
+            if enabled else np.nan
+        )
     })
 
 
-summary_df = pd.DataFrame(summary_rows)
+screening_summary_df = pd.DataFrame(criterion_summary)
+
+
+if active_criteria == 0:
+    st.warning(
+        """
+        No screening criteria are active.
+
+        Enter one or more thresholds in the sidebar to perform
+        the compound surface screening.
+        """
+    )
+
+else:
+    s1, s2, s3 = st.columns(3)
+
+    s1.metric("Active Criteria", active_criteria)
+
+    s2.metric(
+        "Cells with at Least One Exceedance",
+        f"{np.count_nonzero(risk_count > 0):,}"
+    )
+
+    s3.metric(
+        "Maximum Simultaneous Exceedances",
+        f"{np.max(risk_count)} / {active_criteria}"
+    )
+
+    st.subheader("Compound Screening Map")
+
+    st.plotly_chart(
+        make_heatmap(
+            x_values,
+            y_values,
+            risk_score,
+            "Compound Surface Screening Score",
+            "Exceeded criteria (%)",
+            colorscale="Inferno",
+            highlight_point=highlight_pt
+        ),
+        use_container_width=True
+    )
+
+    st.subheader("Individual Screening Maps")
+
+    for key, title in criterion_names.items():
+        if np.any(criteria[key]):
+            st.plotly_chart(
+                make_heatmap(
+                    x_values,
+                    y_values,
+                    criteria[key].astype(float),
+                    title + " Exceedance",
+                    "Flag (0 or 1)",
+                    colorscale="Inferno",
+                    highlight_point=highlight_pt
+                ),
+                use_container_width=True
+            )
+
+
+st.subheader("Screening Criteria and Thresholds")
 
 st.dataframe(
-    summary_df.round(8),
+    screening_summary_df.round(4),
     use_container_width=True,
-    hide_index=True,
+    hide_index=True
+)
+
+st.caption(
+    """
+    Threshold = 0 means Disabled.
+    A disabled criterion is excluded from the compound score.
+    A zero flag does not establish that a location is safe or compliant.
+    """
 )
 
 
-# ============================================================
-# 18. EXPORT RESULTS
-# ============================================================
+# =========================================================
+# 11. GEOMETRIC STATISTICS
+# =========================================================
 
-st.subheader("6. Download Results")
+st.header("6. Geometric Statistics")
 
-summary_csv = summary_df.to_csv(
-    index=False,
-).encode("utf-8-sig")
+summary = []
 
+for key, title in geometry_names.items():
+    stats = curvature_statistics(results[key])
 
-st.download_button(
-    "Download Analysis Summary",
-    data=summary_csv,
-    file_name="road_surface_analysis_summary.csv",
-    mime="text/csv",
-    use_container_width=True,
+    summary.append({
+        "Parameter": title,
+        **stats
+    })
+
+summary_df = pd.DataFrame(summary)
+
+st.dataframe(
+    summary_df.round(6),
+    use_container_width=True
 )
 
 
-X, Y = np.meshgrid(x, y)
+# =========================================================
+# 12. RELIABILITY ENGINE
+# =========================================================
 
-grid_export = pd.DataFrame({
-
-    "X": X.ravel(),
-
-    "Y": Y.ravel(),
-
-    "Z": z.ravel(),
-
-    "Gaussian_K": results["Gaussian Curvature (K)"].ravel(),
-
-    "Mean_H": results["Mean Curvature (H)"].ravel(),
-
-    "Principal_k1": results["Principal Curvature k1"].ravel(),
-
-    "Principal_k2": results["Principal Curvature k2"].ravel(),
-
-    "Slope_percent": results["Slope Magnitude (%)"].ravel(),
-
-})
+st.header("7. Road Surface Reliability & Uncertainty Engine")
 
 
-grid_csv = grid_export.to_csv(
-    index=False,
-).encode("utf-8-sig")
+# ---------------------------------------------------------
+# A. MULTI-SCALE STABILITY
+# ---------------------------------------------------------
 
+st.subheader("A. Multi-Scale Stability Analysis")
 
-st.download_button(
-    "Download Full Grid Results",
-    data=grid_csv,
-    file_name="road_surface_full_grid_results.csv",
-    mime="text/csv",
-    use_container_width=True,
+st.write(
+    """
+    The same measured surface is analyzed using two different
+    Gaussian smoothing scales.
+
+    Large differences between the resulting curvature maps
+    indicate sensitivity to the selected smoothing scale.
+    """
 )
 
+scale_col1, scale_col2 = st.columns(2)
 
-# ============================================================
-# 19. ENGINEERING NOTES
-# ============================================================
+with scale_col1:
+    sigma_1 = st.number_input(
+        "First smoothing scale (grid cells)",
+        min_value=0.0,
+        max_value=5.0,
+        value=1.0,
+        step=0.5
+    )
 
-st.subheader("7. Engineering Notes")
+with scale_col2:
+    sigma_2 = st.number_input(
+        "Second smoothing scale (grid cells)",
+        min_value=0.0,
+        max_value=5.0,
+        value=2.0,
+        step=0.5
+    )
 
-with st.expander("Read calculation definitions and limitations"):
 
-    st.markdown(
+scale_df = pd.DataFrame()
+
+if sigma_1 == sigma_2:
+    st.warning(
+        "Choose two different smoothing scales to compare results."
+    )
+
+else:
+    Z_scale_1 = gaussian_smooth(Z, sigma_1)
+    Z_scale_2 = gaussian_smooth(Z, sigma_2)
+
+    result_scale_1 = calculate_surface(
+        x_values, y_values, Z_scale_1
+    )
+
+    result_scale_2 = calculate_surface(
+        x_values, y_values, Z_scale_2
+    )
+
+    scale_comparisons = []
+
+    parameters_to_compare = [
+        "K",
+        "H",
+        "longitudinal_curvature",
+        "transverse_curvature"
+    ]
+
+    for parameter in parameters_to_compare:
+        score, difference = stability_score(
+            result_scale_1[parameter],
+            result_scale_2[parameter]
+        )
+
+        scale_comparisons.append({
+            "Parameter": geometry_names[parameter],
+            "Stability Score (%)": score,
+            "RMS Difference": difference
+        })
+
+    scale_df = pd.DataFrame(scale_comparisons)
+
+    st.dataframe(
+        scale_df.round(6),
+        use_container_width=True
+    )
+
+    st.caption(
         """
-        **Gaussian Curvature (K)**
-
-        Product of the two principal curvatures.
-
-        **Mean Curvature (H)**
-
-        Average of the two principal curvatures under the
-        sign convention used in this implementation.
-
-        **Principal Curvatures (k1 and k2)**
-
-        The two principal normal curvatures at a surface point.
-
-        **Slope Magnitude**
-
-        Combined gradient magnitude expressed as a percentage.
-        It is not a separate longitudinal grade or crossfall report.
-
-        **Input assumptions**
-
-        - The surface is represented as Z = f(X, Y).
-        - X, Y, and Z must use the same linear unit.
-        - Coordinates must be in a suitable projected coordinate system.
-        - The input must form a complete rectangular grid.
-        - Duplicate X-Y points are averaged.
-        - Missing grid cells are not interpolated.
-
-        **Numerical limitations**
-
-        - Derivatives are estimated numerically.
-        - Coarse grids and noisy survey measurements can affect results.
-        - Boundary derivatives may be less reliable.
-        - The software does not automatically denoise survey data.
-        - It does not certify pavement condition or road safety.
+        Higher stability means the two selected smoothing scales
+        produced more similar results. It does not prove absolute accuracy.
         """
     )
 
 
-st.warning(
-    "Do not use this prototype as the sole basis for road design, "
-    "maintenance, or safety decisions. Validate results against "
-    "independent analytical and surveyed reference data."
+# ---------------------------------------------------------
+# B. ELEVATION UNCERTAINTY SIMULATION
+# ---------------------------------------------------------
+
+st.subheader("B. Elevation Measurement Uncertainty")
+
+st.write(
+    """
+    This simulation introduces random errors into the measured
+    elevation values.
+
+    It evaluates how much the calculated curvatures change
+    under the assumed elevation measurement noise.
+    """
+)
+
+noise_col1, noise_col2 = st.columns(2)
+
+with noise_col1:
+    noise_level = st.number_input(
+        "Assumed elevation noise standard deviation (m)",
+        min_value=0.0,
+        max_value=1.0,
+        value=0.005,
+        step=0.001,
+        format="%.4f"
+    )
+
+with noise_col2:
+    number_of_trials = st.slider(
+        "Number of simulation trials",
+        min_value=5,
+        max_value=50,
+        value=20
+    )
+
+
+current_signature = make_simulation_signature(
+    x_values,
+    y_values,
+    Z,
+    noise_level,
+    number_of_trials
 )
 
 
-# ============================================================
-# 20. FOOTER
-# ============================================================
+# Clear stale results when the surface or simulation settings change.
+if (
+    st.session_state.uncertainty_signature is not None
+    and st.session_state.uncertainty_signature != current_signature
+):
+    st.session_state.uncertainty_data = None
+    st.session_state.uncertainty_signature = None
+
+
+if st.button("Run Reliability Test", type="primary"):
+    if noise_level <= 0:
+        st.warning(
+            "Enter a noise standard deviation greater than zero."
+        )
+
+    else:
+        simulation_result = online_uncertainty_simulation(
+            x_values,
+            y_values,
+            Z,
+            noise_level,
+            number_of_trials,
+            geometry_names=geometry_names,
+            seed=42
+        )
+
+        st.session_state.uncertainty_data = simulation_result
+        st.session_state.uncertainty_signature = current_signature
+
+        st.success(
+            "Elevation uncertainty simulation completed and saved."
+        )
+
+
+# ---------------------------------------------------------
+# DISPLAY SAVED SIMULATION RESULTS
+# ---------------------------------------------------------
+
+saved_uncertainty = st.session_state.uncertainty_data
+
+if (
+    saved_uncertainty is not None
+    and st.session_state.uncertainty_signature == current_signature
+):
+    st.subheader("Saved Simulation Results")
+
+    st.caption(
+        "These results remain available when you change the selected point."
+    )
+
+    st.dataframe(
+        saved_uncertainty["summary"].round(8),
+        use_container_width=True
+    )
+
+    st.subheader("Spatial Uncertainty Maps")
+
+    for parameter in saved_uncertainty["parameters"]:
+        st.plotly_chart(
+            make_heatmap(
+                x_values,
+                y_values,
+                saved_uncertainty["maps"][parameter],
+                "Uncertainty: " + geometry_names[parameter],
+                "Simulation standard deviation",
+                colorscale="Inferno",
+                highlight_point=highlight_pt
+            ),
+            use_container_width=True
+        )
+
+    st.caption(
+        """
+        The maps show the standard deviation of simulated curvature
+        values at each grid cell. They are conditional on the assumed
+        elevation noise and the simulation setup.
+        """
+    )
+
+else:
+    st.info(
+        "Run the Reliability Test to generate and save uncertainty maps."
+    )
+
+
+# =========================================================
+# 13. POINT STORY
+# =========================================================
+
+st.header("8. Point-Based Engineering Inspection")
+
+st.write(
+    """
+    Select a specific road surface location to inspect its
+    elevation, slope, curvature and screening results.
+    """
+)
+
+point_col1, point_col2 = st.columns(2)
+
+with point_col1:
+    selected_x = st.selectbox(
+        "Select X coordinate (m)",
+        x_values,
+        key="point_story_x"
+    )
+
+with point_col2:
+    selected_y = st.selectbox(
+        "Select Y coordinate (m)",
+        y_values,
+        key="point_story_y"
+    )
+
+
+ix = int(np.argmin(np.abs(x_values - selected_x)))
+iy = int(np.argmin(np.abs(y_values - selected_y)))
+
+# Exact selected point used by the Point Story and map markers.
+highlight_pt = (
+    float(x_values[ix]),
+    float(y_values[iy])
+)
+
+
+point_results = {
+    "X (m)": x_values[ix],
+    "Y (m)": y_values[iy],
+    "Elevation Z (m)": Z[iy, ix]
+}
+
+for key, title in geometry_names.items():
+    point_results[title] = results[key][iy, ix]
+
+
+if active_criteria > 0:
+    point_results["Compound Screening Score (%)"] = risk_score[iy, ix]
+    point_results["Number of Exceedances"] = int(risk_count[iy, ix])
+
+
+point_df = pd.DataFrame(
+    list(point_results.items()),
+    columns=["Parameter", "Value"]
+)
+
+st.subheader("Selected Point Results")
+
+st.dataframe(
+    point_df.round(6),
+    use_container_width=True,
+    hide_index=True
+)
+
+
+# ---------------------------------------------------------
+# POINT UNCERTAINTY RESULTS
+# ---------------------------------------------------------
+
+st.subheader("Uncertainty at Selected Point")
+
+saved_uncertainty = st.session_state.uncertainty_data
+uncertainty_point_rows = []
+
+if (
+    saved_uncertainty is not None
+    and st.session_state.uncertainty_signature == current_signature
+):
+    st.write(
+        f"""
+        **Assumed elevation noise standard deviation:**
+        ±{saved_uncertainty['noise_level']:.6f} m
+
+        **Number of simulation trials:**
+        {saved_uncertainty['number_of_trials']}
+        """
+    )
+
+    for parameter in saved_uncertainty["parameters"]:
+        base_value = float(results[parameter][iy, ix])
+
+        sigma_value = float(
+            saved_uncertainty["maps"][parameter][iy, ix]
+        )
+
+        uncertainty_point_rows.append({
+            "Parameter": geometry_names[parameter],
+            "Calculated Value": base_value,
+            "Simulation Standard Deviation (σ)": sigma_value,
+            "Lower Value (Value - σ)": base_value - sigma_value,
+            "Upper Value (Value + σ)": base_value + sigma_value
+        })
+
+    uncertainty_point_df = pd.DataFrame(uncertainty_point_rows)
+
+    st.dataframe(
+        uncertainty_point_df.round(8),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.caption(
+        """
+        Value ± σ is a one-standard-deviation descriptive interval
+        around the calculated value. It is not automatically a
+        confidence interval or a guaranteed measurement range.
+        """
+    )
+
+else:
+    st.info(
+        """
+        No current uncertainty simulation is available.
+        Run the Reliability Test above to inspect uncertainty at this point.
+        """
+    )
+
+
+# ---------------------------------------------------------
+# POINT INTERPRETATION
+# ---------------------------------------------------------
+
+point_grade = float(results["longitudinal_grade"][iy, ix])
+point_cross = float(results["cross_slope"][iy, ix])
+
+if point_grade > 0:
+    grade_description = (
+        "The surface rises in the positive X direction."
+    )
+elif point_grade < 0:
+    grade_description = (
+        "The surface falls in the positive X direction."
+    )
+else:
+    grade_description = (
+        "The longitudinal grade is approximately zero."
+    )
+
+
+if point_cross > 0:
+    cross_description = (
+        "The surface rises in the positive Y direction."
+    )
+elif point_cross < 0:
+    cross_description = (
+        "The surface falls in the positive Y direction."
+    )
+else:
+    cross_description = (
+        "The cross slope is approximately zero."
+    )
+
+
+point_flags = []
+
+for key, title in {
+    "Grade_Exceedance": "Longitudinal grade",
+    "Cross_Slope_Exceedance": "Cross slope",
+    "Longitudinal_Curvature_Exceedance": "Longitudinal curvature",
+    "Transverse_Curvature_Exceedance": "Transverse curvature"
+}.items():
+    if criteria[key][iy, ix]:
+        point_flags.append(title)
+
+
+if active_criteria == 0:
+    screening_story = (
+        "Screening has not been performed because no criteria are active."
+    )
+elif point_flags:
+    screening_story = (
+        "Exceeded criteria: " + ", ".join(point_flags)
+    )
+else:
+    screening_story = (
+        "No active screening thresholds were exceeded at this point."
+    )
+
+
+point_story_text = (
+    f"Point Story ({x_values[ix]:.3f} m, {y_values[iy]:.3f} m)\n\n"
+    f"- Elevation: {Z[iy, ix]:.3f} m\n"
+    f"- Longitudinal behaviour: {grade_description}\n"
+    f"- Transverse behaviour: {cross_description}\n"
+    f"- {screening_story}"
+)
+
+st.info(point_story_text)
+
+
+# =========================================================
+# 14. EXPORT RESULTS
+# =========================================================
+
+st.header("9. Export Engineering Results")
+
+X_grid, Y_grid = np.meshgrid(x_values, y_values)
+
+output_data = {
+    "X_m": X_grid.ravel(),
+    "Y_m": Y_grid.ravel(),
+    "Z_m": Z.ravel(),
+
+    "Longitudinal_Grade_percent":
+        results["longitudinal_grade"].ravel(),
+
+    "Cross_Slope_percent":
+        results["cross_slope"].ravel(),
+
+    "Total_Slope_percent":
+        results["slope_magnitude"].ravel(),
+
+    "Longitudinal_Curvature_1_per_m":
+        results["longitudinal_curvature"].ravel(),
+
+    "Transverse_Curvature_1_per_m":
+        results["transverse_curvature"].ravel(),
+
+    "Gaussian_Curvature_1_per_m2":
+        results["K"].ravel(),
+
+    "Mean_Curvature_1_per_m":
+        results["H"].ravel(),
+
+    "Principal_Curvature_1_1_per_m":
+        results["k1"].ravel(),
+
+    "Principal_Curvature_2_1_per_m":
+        results["k2"].ravel()
+}
+
+
+for key in criteria:
+    output_data[key] = criteria[key].astype(int).ravel()
+
+
+output_data["Compound_Risk_Count"] = risk_count.ravel()
+
+output_data["Compound_Screening_Score_percent"] = (
+    risk_score.ravel()
+)
+
+
+# Include current uncertainty maps in the full grid export.
+if (
+    saved_uncertainty is not None
+    and st.session_state.uncertainty_signature == current_signature
+):
+    for parameter in saved_uncertainty["parameters"]:
+        output_column = "Uncertainty_SD_" + parameter
+
+        output_data[output_column] = (
+            saved_uncertainty["maps"][parameter].ravel()
+        )
+
+
+output = pd.DataFrame(output_data)
+
+
+# CSV EXPORT
+csv_data = output.to_csv(index=False).encode("utf-8-sig")
+
+st.download_button(
+    label="Download Surface Analysis CSV",
+    data=csv_data,
+    file_name="road_surface_analysis.csv",
+    mime="text/csv"
+)
+
+
+# EXCEL EXPORT
+excel_buffer = BytesIO()
+
+with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+    output.to_excel(
+        writer,
+        sheet_name="Surface Results",
+        index=False
+    )
+
+    summary_df.to_excel(
+        writer,
+        sheet_name="Geometry Summary",
+        index=False
+    )
+
+    if not scale_df.empty:
+        scale_df.to_excel(
+            writer,
+            sheet_name="Scale Stability",
+            index=False
+        )
+
+    screening_summary_df.to_excel(
+        writer,
+        sheet_name="Surface Screening",
+        index=False
+    )
+
+    # Selected point inspection
+    point_df.to_excel(
+        writer,
+        sheet_name="Point Inspection",
+        index=False
+    )
+
+    # Point-level uncertainty, if available
+    if uncertainty_point_rows:
+        uncertainty_point_df.to_excel(
+            writer,
+            sheet_name="Point Uncertainty",
+            index=False
+        )
+
+    # Uncertainty summary and simulation settings
+    if (
+        saved_uncertainty is not None
+        and st.session_state.uncertainty_signature == current_signature
+    ):
+        saved_uncertainty["summary"].to_excel(
+            writer,
+            sheet_name="Uncertainty Summary",
+            index=False
+        )
+
+        simulation_info_df = pd.DataFrame({
+            "Setting": [
+                "Assumed Elevation Noise Standard Deviation",
+                "Number of Simulation Trials",
+                "Random Seed"
+            ],
+            "Value": [
+                saved_uncertainty["noise_level"],
+                saved_uncertainty["number_of_trials"],
+                saved_uncertainty["random_seed"]
+            ],
+            "Unit": [
+                "m",
+                "trials",
+                "dimensionless"
+            ]
+        })
+
+        simulation_info_df.to_excel(
+            writer,
+            sheet_name="Simulation Settings",
+            index=False
+        )
+
+
+st.download_button(
+    label="Download Engineering Excel Report",
+    data=excel_buffer.getvalue(),
+    file_name="road_surface_engineering_report.xlsx",
+    mime=(
+        "application/vnd.openxmlformats-officedocument."
+        "spreadsheetml.sheet"
+    )
+)
+
+
+# =========================================================
+# 15. ENGINEERING INTERPRETATION
+# =========================================================
+
+st.header("10. Engineering Interpretation")
+
+st.markdown(
+    """
+    ### Main capabilities
+
+    - 3D road surface visualization.
+    - Longitudinal and transverse slope analysis.
+    - Gaussian and Mean curvature.
+    - Principal surface curvatures.
+    - Directional normal curvature.
+    - Multi-criteria geometric screening.
+    - Multi-scale numerical stability analysis.
+    - Elevation measurement noise simulation.
+    - Online uncertainty calculation.
+    - Saved spatial uncertainty maps.
+    - Point-based engineering inspection.
+    - Point-level uncertainty reporting.
+    - CSV and multi-sheet Excel export.
+
+    ### Engineering limitations
+
+    - Input data must form a complete, regularly spaced XYZ grid.
+    - X, Y and Z must all use metres.
+    - The longitudinal direction is assumed to be the positive X direction.
+    - The transverse direction is assumed to be the positive Y direction.
+    - Screening thresholds are user-defined and are not automatically AASHTO limits.
+    - Numerical stability does not prove measurement accuracy.
+    - Simulated elevation noise is an assumed condition, not a measured instrument error.
+    - Surface curvature is not equivalent to horizontal alignment curvature.
+    - The application does not independently calculate vehicle friction demand.
+    - The application does not certify drainage performance or road safety compliance.
+    """
+)
+
+st.success("Road Surface Analysis completed.")
+
+
+# =========================================================
+# 16. FOOTER
+# =========================================================
 
 st.caption(
-    "© 2026 worodd9-tech. All Rights Reserved. | Prototype"
+    "© 2027 worodd9-tech. All Rights Reserved. | Prototype"
 )
